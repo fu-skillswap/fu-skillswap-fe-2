@@ -39,16 +39,18 @@ const BOOKING_STATUSES = [
   'PAYMENT_EXPIRED',
 ] as const;
 
-/** Upper bound when listing confirmed bookings to find sessions whose time has passed. */
-const CONFIRMED_SCAN_SIZE = 200;
+/** Page size (kept within the backend's usual page-size cap) when scanning confirmed bookings. */
+const CONFIRMED_SCAN_SIZE = 50;
+/** Max pages scanned to find confirmed sessions whose time has passed. */
+const CONFIRMED_SCAN_MAX_PAGES = 4;
 
 interface BookingCounts {
-  total: number;
-  requested: number;
-  completed: number;
-  underReview: number;
+  total?: number;
+  requested?: number;
+  completed?: number;
+  underReview?: number;
   /** CONFIRMED bookings whose end time has passed: waiting for the session to be confirmed. */
-  awaitingCompletion: number;
+  awaitingCompletion?: number;
 }
 
 function isPastSession(booking: AdminBooking, now = Date.now()) {
@@ -56,27 +58,51 @@ function isPastSession(booking: AdminBooking, now = Date.now()) {
   return booking.bookingStatus === 'CONFIRMED' && Number.isFinite(end) && end < now;
 }
 
-/** System-wide counts: the dashboard breakdown by raw status, or one count query per status. */
+/** Resolves to `undefined` instead of rejecting so one failed metric never hides the others. */
+function settle<T>(promise: Promise<T>): Promise<T | undefined> {
+  return promise.catch(() => undefined);
+}
+
+/** Total elements reported by `GET /api/admin/bookings` for an optional status. */
+async function countBookings(status?: string) {
+  const data = await adminRepo.getBookings({ status, page: 0, size: 1 });
+  return Number(data.totalElements) || 0;
+}
+
+async function countPastConfirmedSessions() {
+  let count = 0;
+  for (let page = 0; page < CONFIRMED_SCAN_MAX_PAGES; page += 1) {
+    const data = await adminRepo.getBookings({
+      status: 'CONFIRMED',
+      page,
+      size: CONFIRMED_SCAN_SIZE,
+    });
+    count += data.content.filter((booking) => isPastSession(booking)).length;
+    if (page + 1 >= data.totalPages) break;
+  }
+  return count;
+}
+
+/**
+ * System-wide counts. Each metric is loaded independently: the booking list's `totalElements`
+ * per status is the source of truth, with the dashboard's per-status breakdown as a fallback.
+ */
 async function loadBookingCounts(): Promise<BookingCounts> {
-  const confirmedPromise = adminRepo
-    .getBookings({ status: 'CONFIRMED', page: 0, size: CONFIRMED_SCAN_SIZE })
-    .then((data) => data.content.filter((booking) => isPastSession(booking)).length);
-  const breakdown = await adminRepo
-    .getOverview()
-    .then((overview) => overview.bookings ?? null)
-    .catch(() => null);
-  const countOf = async (status: string) =>
-    breakdown
-      ? (breakdown[status] ?? 0)
-      : (await adminRepo.getBookings({ status, page: 0, size: 1 })).totalElements;
-  const total = breakdown
-    ? Object.values(breakdown).reduce((sum, value) => sum + (Number(value) || 0), 0)
-    : (await adminRepo.getBookings({ page: 0, size: 1 })).totalElements;
-  const [requested, completed, underReview, awaitingCompletion] = await Promise.all([
+  const breakdownPromise = settle(adminRepo.getOverview().then((o) => o.bookings ?? undefined));
+  const countOf = async (status?: string) => {
+    const counted = await settle(countBookings(status));
+    if (counted !== undefined) return counted;
+    const breakdown = await breakdownPromise;
+    if (!breakdown) return undefined;
+    if (status) return Number(breakdown[status]) || 0;
+    return Object.values(breakdown).reduce((sum, value) => sum + (Number(value) || 0), 0);
+  };
+  const [total, requested, completed, underReview, awaitingCompletion] = await Promise.all([
+    countOf(),
     countOf('REQUESTED'),
     countOf('COMPLETED'),
     countOf('UNDER_REVIEW'),
-    confirmedPromise,
+    settle(countPastConfirmedSessions()),
   ]);
   return { total, requested, completed, underReview, awaitingCompletion };
 }
@@ -132,11 +158,7 @@ export function AdminBookingsView() {
   const [counts, setCounts] = useState<BookingCounts>();
 
   const loadCounts = useCallback(async () => {
-    try {
-      setCounts(await loadBookingCounts());
-    } catch {
-      setCounts(undefined);
-    }
+    setCounts(await loadBookingCounts());
   }, []);
 
   useEffect(() => {
